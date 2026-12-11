@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 
-import resource
 import sys
 import time
+
+try:
+    import resource
+except ImportError:  # resource is not available on Windows
+    resource = None
 
 
 GAP = 30
@@ -19,28 +23,112 @@ ALPHA = (
 CODE = {letter: index for index, letter in enumerate("ACGT")}
 
 
+def peak_memory_kb():
+    """Return this process's peak resident memory in kilobytes."""
+    if resource is not None:
+        peak = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        # Linux reports KB; macOS reports bytes.
+        return peak / 1024.0 if sys.platform == "darwin" else peak
+
+    if sys.platform == "win32":
+        import ctypes
+
+        class ProcessMemoryCounters(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        counters = ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        kernel32 = ctypes.WinDLL("Kernel32.dll")
+        psapi = ctypes.WinDLL("Psapi.dll")
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        get_memory_info = psapi.GetProcessMemoryInfo
+        get_memory_info.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ProcessMemoryCounters),
+            ctypes.c_ulong,
+        ]
+        get_memory_info.restype = ctypes.c_int
+
+        if not get_memory_info(
+            kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb
+        ):
+            raise ctypes.WinError()
+        return counters.PeakWorkingSetSize / 1024.0
+
+    raise RuntimeError("peak memory measurement is unsupported on this platform")
+
+
 def read_input(path):
     """Read the input file and generate both complete strings."""
     with open(path, encoding="utf-8") as source:
         lines = [line.strip() for line in source if line.strip()]
 
+    if len(lines) < 2:
+        raise ValueError(
+            "expected two sequences, each followed by zero or more indices"
+        )
+
     x = lines[0]
+    _validate_sequence(x, "first sequence")
     position = 1
 
-    while position < len(lines) and lines[position].isdigit():
-        index = int(lines[position]) + 1
-        x = x[:index] + x + x[index:]
+    while position < len(lines) and lines[position].isdecimal():
+        x = _duplicate_at_index(x, lines[position], "first sequence")
         position += 1
 
+    if position >= len(lines):
+        raise ValueError("missing second sequence")
+
     y = lines[position]
+    _validate_sequence(y, "second sequence")
     position += 1
 
     while position < len(lines):
-        index = int(lines[position]) + 1
-        y = y[:index] + y + y[index:]
+        y = _duplicate_at_index(y, lines[position], "second sequence")
         position += 1
 
     return x, y
+
+
+def _validate_sequence(sequence, name):
+    """Reject empty sequences and symbols outside the alignment alphabet."""
+    if not sequence:
+        raise ValueError(f"{name} must not be empty")
+
+    invalid = next((letter for letter in sequence if letter not in CODE), None)
+    if invalid is not None:
+        raise ValueError(
+            f"{name} contains invalid character {invalid!r}; "
+            "expected only A, C, G, or T"
+        )
+
+
+def _duplicate_at_index(sequence, raw_index, name):
+    """Duplicate a sequence by inserting its current contents after index."""
+    if not raw_index.isdecimal():
+        raise ValueError(
+            f"expected a non-negative integer index for {name}, got {raw_index!r}"
+        )
+
+    index = int(raw_index)
+    if index >= len(sequence):
+        raise ValueError(
+            f"index {index} for {name} is out of range for length {len(sequence)}"
+        )
+
+    insertion_point = index + 1
+    return sequence[:insertion_point] + sequence + sequence[insertion_point:]
 
 
 def last_row(x, x_indices, y, y_indices):
@@ -68,7 +156,7 @@ def last_row(x, x_indices, y, y_indices):
     return previous
 
 
-def basic_alignment(x, y, a, b, c, d):
+def basic_alignment(x, y, encoded_x, encoded_y, a, b, c, d):
     """Align x[a:b] with y[c:d] using full DP and traceback."""
     m = b - a
     n = d - c
@@ -82,11 +170,12 @@ def basic_alignment(x, y, a, b, c, d):
         dp[0][j] = j * GAP
 
     for i in range(1, m + 1):
-        penalties = ALPHA[CODE[x[a + i - 1]]]
+        xi = a + i - 1
+        penalties = ALPHA[encoded_x[xi]]
 
         for j in range(1, n + 1):
             dp[i][j] = min(
-                dp[i - 1][j - 1] + penalties[CODE[y[c + j - 1]]],
+                dp[i - 1][j - 1] + penalties[encoded_y[c + j - 1]],
                 dp[i - 1][j] + GAP,
                 dp[i][j - 1] + GAP,
             )
@@ -102,7 +191,7 @@ def basic_alignment(x, y, a, b, c, d):
             and j > 0
             and dp[i][j]
             == dp[i - 1][j - 1]
-            + ALPHA[CODE[x[a + i - 1]]][CODE[y[c + j - 1]]]
+            + ALPHA[encoded_x[a + i - 1]][encoded_y[c + j - 1]]
         ):
             first.append(x[a + i - 1])
             second.append(y[c + j - 1])
@@ -134,8 +223,10 @@ def efficient_alignment(x, y):
     if swapped:
         x, y = y, x
 
-    encoded_x = [CODE[letter] for letter in x]
-    encoded_y = [CODE[letter] for letter in y]
+    # Bytes store each encoded nucleotide in one byte instead of a Python list
+    # pointer, and are reused by both the linear-space and base-case DP.
+    encoded_x = bytes(CODE[letter] for letter in x)
+    encoded_y = bytes(CODE[letter] for letter in y)
 
     first_chunks = []
     second_chunks = []
@@ -160,7 +251,7 @@ def efficient_alignment(x, y):
         # Use ordinary DP with traceback for small subproblems.
         if min(m, n) <= BASE_CASE_THRESHOLD:
             cost, first, second = basic_alignment(
-                x, y, a, b, c, d
+                x, y, encoded_x, encoded_y, a, b, c, d
             )
             first_chunks.append(first)
             second_chunks.append(second)
@@ -224,28 +315,27 @@ def main():
     input_path = sys.argv[1]
     output_path = sys.argv[2]
 
-    x, y = read_input(input_path)
+    try:
+        x, y = read_input(input_path)
+    except ValueError as error:
+        raise SystemExit(f"Invalid input: {error}") from None
 
-    start_time = time.time()
+    start_time = time.perf_counter()
     cost, first, second = efficient_alignment(x, y)
-    elapsed_ms = (time.time() - start_time) * 1000.0
-
-    memory_kb = float(
-        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    )
-
-    # Linux, including Colab, reports KB; macOS reports bytes.
-    if sys.platform == "darwin":
-        memory_kb /= 1024.0
+    elapsed_ms = (time.perf_counter() - start_time) * 1000.0
 
     with open(output_path, "w", encoding="utf-8") as destination:
-        destination.write(
-            f"{cost}\n"
-            f"{first}\n"
-            f"{second}\n"
-            f"{elapsed_ms:.6f}\n"
-            f"{memory_kb:.6f}\n"
-        )
+        destination.write(f"{cost}\n")
+        destination.write(first)
+        destination.write("\n")
+        destination.write(second)
+        destination.write("\n")
+        destination.write(f"{elapsed_ms:.6f}\n")
+
+        # Capture peak RSS after writing both full alignments, without building
+        # a second large string containing the entire output.
+        memory_kb = peak_memory_kb()
+        destination.write(f"{memory_kb:.6f}\n")
 
 
 if __name__ == "__main__":
